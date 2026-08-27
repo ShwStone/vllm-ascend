@@ -14,6 +14,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SingleTypeKVCacheManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
@@ -26,6 +27,72 @@ from vllm.v1.request import Request
 if TYPE_CHECKING:
     from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 
+
+# ### PATCH START: compress-aware sliding-window manager (DSV4 compressor)
+class CompressSlidingWindowManager(SlidingWindowManager):
+    """Sliding-window manager for DSV4 compressor state caches.
+
+    The compressor state cache holds one state per ``compress_ratio`` tokens,
+    but the stock SlidingWindowManager does its block math in raw token
+    counts, over-billing allocations by compress_ratio x and deadlocking long
+    requests at util 0.80. Convert token counts to states before delegating.
+    compress_ratio=1 specs (the DSV4 SWA cache) are unaffected.
+    """
+
+    def __init__(self, kv_cache_spec: KVCacheSpec, **kwargs) -> None:
+        super().__init__(kv_cache_spec, **kwargs)
+        self.compress_ratio = getattr(kv_cache_spec, "compress_ratio", 1)
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int | None = None,
+        num_tokens_main_model: int | None = None,
+        apply_admission_cap: bool = False,
+    ) -> int:
+        cr = self.compress_ratio
+        num_tokens //= cr
+        total_computed_tokens //= cr
+        if num_local_computed_tokens is not None:
+            num_local_computed_tokens //= cr
+        if num_tokens_main_model is not None:
+            num_tokens_main_model //= cr
+        return super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+        )
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        return super().remove_skipped_blocks(
+            request_id,
+            processed_computed_tokens // self.compress_ratio,
+            num_prompt_tokens,
+        )
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        return super().allocate_new_blocks(
+            request_id,
+            num_tokens // self.compress_ratio,
+            num_tokens_main_model // self.compress_ratio,
+        )
+
+
+# ### PATCH END
 
 class CompressAttentionManager(FullAttentionManager):
     def __init__(self, kv_cache_spec: "AscendMLAAttentionSpec", block_pool: BlockPool, **kwargs) -> None:

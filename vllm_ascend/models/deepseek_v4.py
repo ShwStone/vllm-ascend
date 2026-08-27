@@ -132,6 +132,10 @@ class AscendCompressorStateCache(CompressorStateCache):
             sliding_window=self.sliding_window,
             alignment=None,
             page_size_padded=page_size_padded,
+            # ### PATCH: bill compressor admission in states, not tokens
+            compress_ratio=self.compress_ratio,
+            model_version="deepseek_v4",
+            # ### PATCH END
         )
 
     def forward(self): ...
