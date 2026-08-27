@@ -12,7 +12,10 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Slid
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec, SlidingWindowMLASpec
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
-from vllm_ascend.core.single_type_kv_cache_manager import CompressAttentionManager
+from vllm_ascend.core.single_type_kv_cache_manager import (
+    CompressAttentionManager,
+    CompressSlidingWindowManager,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -164,6 +167,23 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
     def __post_init__(self):
         pass
 
+    # ### PATCH START: compressor admission in states (tokens // ratio)
+    def max_admission_blocks_per_request(
+        self, max_in_flight_tokens: int, max_model_len: int
+    ) -> int:
+        if self.compress_ratio > 1:
+            in_flight_states = cdiv(max_in_flight_tokens, self.compress_ratio)
+            max_states = cdiv(max_model_len, self.compress_ratio)
+            num_states = min(
+                self.sliding_window - 1 + in_flight_states, max_states
+            )
+            return cdiv(num_states, self.block_size) + 1
+        return super().max_admission_blocks_per_request(
+            max_in_flight_tokens, max_model_len
+        )
+
+    # ### PATCH END
+
     @property
     def storage_block_size(self) -> int:
         return self.block_size
@@ -217,6 +237,7 @@ def register_ascend_kv_cache_specs() -> None:
     )
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendSlidingWindowMLASpec,
-        manager_class=SlidingWindowManager,
+        # ### PATCH: compress-aware manager (DSV4 compressor states)
+        manager_class=CompressSlidingWindowManager,
         uniform_type_base_spec=SlidingWindowMLASpec,
     )
